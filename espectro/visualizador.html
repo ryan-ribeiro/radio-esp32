@@ -1,0 +1,443 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Analisador de espectro 2,4 GHz — ESP32</title>
+<style>
+  :root{
+    --page:#111111; --surface-1:#191919; --line:#2c2c2c; --grid:#262626;
+    --text-primary:#efefef; --text-secondary:#9c9c9c;
+    --series-1:#338ced; --series-1-fill:rgba(51,140,237,.12);
+    --warn:#f5a524;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--page);color:var(--text-primary);font:14px/1.45 system-ui,"Segoe UI",Roboto,sans-serif}
+  header{display:flex;flex-wrap:wrap;align-items:center;gap:12px;padding:14px 20px;border-bottom:1px solid var(--line)}
+  h1{font-size:17px;margin:0 8px 0 0}
+  h2{font-size:14px;font-weight:600;margin:0}
+  .sub{color:var(--text-secondary);font-size:12.5px;margin:2px 0 10px}
+  .stat{color:var(--text-secondary)} .stat b{color:var(--text-primary);font-variant-numeric:tabular-nums}
+  button{background:var(--series-1);color:#fff;border:0;border-radius:6px;padding:7px 12px;font:inherit;cursor:pointer}
+  button.secondary{background:#2c2c2c}
+  #banner{display:none;padding:8px 20px;background:#3a2f12;color:#ffd98a}
+  main{display:grid;grid-template-columns:repeat(auto-fit,minmax(520px,1fr));gap:16px;padding:16px 20px}
+  section{background:var(--surface-1);border:1px solid var(--line);border-radius:10px;padding:14px 16px;position:relative;min-width:0}
+  section.wide{grid-column:1/-1}
+  svg{display:block;width:100%;height:auto}
+  .axis text{fill:var(--text-secondary);font-size:11px}
+  .axis line,.axis path{stroke:var(--grid)}
+  .lbl{fill:var(--text-primary);font-size:11px}
+  .hit{fill:transparent;cursor:crosshair}
+  .bar{fill:var(--series-1)}
+  .bar.hover{fill:#6aabf1}
+  .net{fill:var(--series-1-fill);stroke:var(--series-1);stroke-width:2;stroke-linejoin:round}
+  .net.hover{fill:rgba(106,171,241,.28);stroke:#b6d5f8}
+  #tip{position:fixed;pointer-events:none;background:#262626;border:1px solid #3a3a3a;border-radius:6px;padding:7px 9px;font-size:12px;
+       color:var(--text-primary);display:none;z-index:10;white-space:nowrap;font-variant-numeric:tabular-nums;box-shadow:0 4px 14px rgba(0,0,0,.4)}
+  #tip .k{color:var(--text-secondary)}
+  canvas{display:block;width:100%;image-rendering:pixelated;border-radius:4px}
+  .legend{display:flex;align-items:center;gap:8px;font-size:11.5px;color:var(--text-secondary);margin-top:8px}
+  .legend .grad{height:8px;flex:0 0 180px;border-radius:4px}
+  .wfx{display:grid;grid-template-columns:repeat(13,1fr);font-size:11px;color:var(--text-secondary);text-align:center;margin-top:4px}
+  table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:13px}
+  th,td{padding:5px 8px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
+  th{color:var(--text-secondary);font-weight:500;font-size:12px}
+  th:first-child,td:first-child{text-align:left}
+  .empty{color:var(--text-secondary);padding:40px 0;text-align:center}
+</style>
+</head>
+<body>
+<header>
+  <h1>Analisador de espectro 2,4 GHz</h1>
+  <span class="stat">Status: <b id="status">desconectado</b></span>
+  <span class="stat">Varreduras: <b id="sweeps">0</b></span>
+  <span class="stat">Tempo por canal: <b id="dwell">—</b></span>
+  <span class="stat">Quadros descartados: <b id="drop">0</b></span>
+  <span style="flex:1"></span>
+  <button id="btnConnect">Conectar ao ESP32</button>
+  <button id="btnDemo" class="secondary">Demonstração</button>
+</header>
+<div id="banner"></div>
+
+<main>
+  <section>
+    <h2>Quadros por segundo em cada canal</h2>
+    <div class="sub">Última medição de cada canal. Mais quadros = canal mais ocupado. Eixo X: canal e frequência central (MHz).</div>
+    <svg id="bars" viewBox="0 0 640 260" role="img" aria-label="Quadros por segundo por canal"></svg>
+  </section>
+
+  <section>
+    <h2>Redes detectadas por frequência</h2>
+    <div class="sub">Cada rede ocupa ~22 MHz em torno do canal. Eixo Y: RSSI do último beacon (dBm).</div>
+    <svg id="nets" viewBox="0 0 640 260" role="img" aria-label="Redes por frequência e RSSI"></svg>
+  </section>
+
+  <section class="wide">
+    <h2>Histórico: RSSI máximo por canal (cascata)</h2>
+    <div class="sub">Cada linha é uma varredura completa; a mais recente fica no topo.</div>
+    <canvas id="wf" width="13" height="90" style="height:270px"></canvas>
+    <div class="wfx" id="wfx"></div>
+    <div class="legend"><span>sem quadros</span><span class="grad" id="grad"></span><span>−95 dBm</span><span>→</span><span>−30 dBm</span></div>
+  </section>
+
+  <section class="wide">
+    <h2>Tabela por canal</h2>
+    <div class="sub">Os mesmos dados dos gráficos.</div>
+    <table>
+      <thead><tr><th>Canal</th><th>Frequência</th><th>Quadros/s</th><th>KB/s</th><th>RSSI máx</th><th>RSSI médio</th><th>Ruído</th><th>Redes</th></tr></thead>
+      <tbody id="tbl"></tbody>
+    </table>
+  </section>
+
+  <section class="wide">
+    <details>
+      <summary style="cursor:pointer"><h2 style="display:inline">Log da serial</h2>
+        <span class="stat" style="margin-left:12px">Erros de linha: <b id="lineErr">0</b></span>
+        <span class="stat" style="margin-left:12px">Reinícios do ESP32: <b id="resets">0</b></span></summary>
+      <div class="sub" style="margin-top:8px">Mensagens que não são medições: avisos, erros e o que o ESP32 imprimir ao travar. Útil para diagnóstico.</div>
+      <pre id="log" style="margin:0;max-height:260px;overflow:auto;background:#111;border:1px solid var(--line);border-radius:6px;padding:10px;font:12px/1.4 ui-monospace,Consolas,monospace;color:var(--text-secondary);white-space:pre-wrap"></pre>
+    </details>
+  </section>
+</main>
+<div id="tip"></div>
+
+<script>
+const NCH = 13;
+const HIST = 90;
+const AP_TTL_MS = 30000;
+const fc = ch => ch === 14 ? 2484 : 2407 + 5 * ch;
+
+const $ = s => document.querySelector(s);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+
+// ---------------- Estado ----------------
+const latest = {};          // ch -> último registro {n,ms,b,rmax,ravg,nf,ap}
+const pendingRow = new Array(NCH).fill(null);
+const history = [];         // linhas da cascata: array de 13 rmax (null = sem quadros)
+const apsMap = new Map();   // bssid -> {ssid,ch,rssi,seen}
+let sweeps = 0;
+
+function handleMsg(m) {
+  if (m.t === 'hello') {
+    $('#dwell').textContent = m.dwell + ' ms';
+    helloCount++; updateDiag();
+    logLine(helloCount === 1 ? 'ESP32 iniciou (firmware ' + m.fw + ')' : 'ESP32 REINICIOU (' + (helloCount - 1) + 'ª vez) — se repetir, veja a fonte/cabo USB');
+  }
+  else if (m.t === 'ch') {
+    latest[m.ch] = m;
+    if (m.ch >= 1 && m.ch <= NCH) pendingRow[m.ch - 1] = m.n ? m.rmax : null;
+    $('#drop').textContent = m.drop;
+    scheduleRender();
+  } else if (m.t === 'ap') {
+    apsMap.set(m.bssid, { ssid: m.ssid, ch: m.ch, rssi: m.rssi, seen: Date.now() });
+  } else if (m.t === 'sweep') {
+    sweeps++;
+    $('#sweeps').textContent = sweeps;
+    if (m.dwell) $('#dwell').textContent = m.dwell + ' ms';
+    history.unshift(pendingRow.slice());
+    if (history.length > HIST) history.pop();
+    const now = Date.now();
+    for (const [k, a] of apsMap) if (now - a.seen > AP_TTL_MS) apsMap.delete(k);
+    scheduleRender(true);
+  }
+}
+
+// ---------------- Render ----------------
+let raf = 0, wfDirty = false;
+function scheduleRender(wf) { wfDirty = wfDirty || !!wf; if (!raf) raf = requestAnimationFrame(() => { raf = 0; render(); }); }
+function render() {
+  renderBars(); renderNets(); renderTable();
+  if (wfDirty) { renderWaterfall(); wfDirty = false; }
+}
+
+const svgNS = 'http://www.w3.org/2000/svg';
+function el(tag, attrs, parent) { const e = document.createElementNS(svgNS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); if (parent) parent.appendChild(e); return e; }
+function niceMax(v) { if (v <= 0) return 10; const p = Math.pow(10, Math.floor(Math.log10(v))); const n = v / p; return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * p; }
+
+// Barras com topo arredondado (4 px) ancoradas na base
+function barPath(x, y, w, h) {
+  const r = Math.min(4, w / 2, h);
+  return `M${x},${y + h}V${y + r}Q${x},${y} ${x + r},${y}H${x + w - r}Q${x + w},${y} ${x + w},${y + r}V${y + h}Z`;
+}
+
+function renderBars() {
+  const svg = $('#bars'); svg.innerHTML = '';
+  const W = 640, H = 260, m = { l: 44, r: 10, t: 12, b: 38 };
+  const iw = W - m.l - m.r, ih = H - m.t - m.b;
+  const vals = [];
+  for (let ch = 1; ch <= NCH; ch++) { const d = latest[ch]; vals.push(d ? d.n / (d.ms / 1000) : 0); }
+  const ymax = niceMax(Math.max(...vals));
+  const ax = el('g', { class: 'axis' }, svg);
+  for (let i = 0; i <= 4; i++) {
+    const v = ymax * i / 4, y = m.t + ih - ih * i / 4;
+    el('line', { x1: m.l, x2: W - m.r, y1: y, y2: y }, ax);
+    el('text', { x: m.l - 6, y: y + 4, 'text-anchor': 'end' }, ax).textContent = v >= 1000 ? (v / 1000) + 'k' : Math.round(v);
+  }
+  const slot = iw / NCH, gap = 2, bw = slot - gap * 2 - 6;
+  for (let ch = 1; ch <= NCH; ch++) {
+    const x = m.l + slot * (ch - 1) + (slot - bw) / 2;
+    const v = vals[ch - 1], h = ih * v / ymax;
+    const bar = h > 0 ? el('path', { class: 'bar', d: barPath(x, m.t + ih - h, bw, h) }, svg) : null;
+    el('text', { x: x + bw / 2, y: H - m.b + 15, 'text-anchor': 'middle' }, ax).textContent = ch;
+    if (ch % 3 === 1) el('text', { x: x + bw / 2, y: H - m.b + 29, 'text-anchor': 'middle' }, ax).textContent = fc(ch);
+    const hit = el('rect', { class: 'hit', x: m.l + slot * (ch - 1), y: m.t, width: slot, height: ih + 20 }, svg);
+    hit.addEventListener('mousemove', e => { bar && bar.classList.add('hover'); showTip(e, chTip(ch)); });
+    hit.addEventListener('mouseleave', () => { bar && bar.classList.remove('hover'); hideTip(); });
+  }
+}
+
+function chTip(ch) {
+  const d = latest[ch];
+  if (!d) return `<b>Canal ${ch}</b> · ${fc(ch)} MHz<br><span class="k">ainda sem medição</span>`;
+  const s = d.ms / 1000;
+  return `<b>Canal ${ch}</b> · ${fc(ch)} MHz<br>` +
+    `<span class="k">Quadros/s</span> ${(d.n / s).toFixed(0)}<br>` +
+    `<span class="k">KB/s</span> ${(d.b / 1024 / s).toFixed(1)}<br>` +
+    (d.n ? `<span class="k">RSSI máx / médio</span> ${d.rmax} / ${d.ravg} dBm<br><span class="k">Ruído</span> ${d.nf} dBm<br>` : '') +
+    `<span class="k">Redes</span> ${d.ap}`;
+}
+
+function renderNets() {
+  const svg = $('#nets'); svg.innerHTML = '';
+  const W = 640, H = 260, m = { l: 44, r: 10, t: 14, b: 38 };
+  const iw = W - m.l - m.r, ih = H - m.t - m.b;
+  const F0 = 2398, F1 = 2486, R0 = -100, R1 = -20;
+  const X = f => m.l + (f - F0) / (F1 - F0) * iw;
+  const Y = r => m.t + ih - (Math.max(R0, Math.min(R1, r)) - R0) / (R1 - R0) * ih;
+  const ax = el('g', { class: 'axis' }, svg);
+  for (let r = R0; r <= R1; r += 20) {
+    el('line', { x1: m.l, x2: W - m.r, y1: Y(r), y2: Y(r) }, ax);
+    el('text', { x: m.l - 6, y: Y(r) + 4, 'text-anchor': 'end' }, ax).textContent = r;
+  }
+  for (let ch = 1; ch <= NCH; ch++) {
+    el('text', { x: X(fc(ch)), y: H - m.b + 15, 'text-anchor': 'middle' }, ax).textContent = ch;
+    if (ch % 3 === 1) el('text', { x: X(fc(ch)), y: H - m.b + 29, 'text-anchor': 'middle' }, ax).textContent = fc(ch);
+  }
+
+  const list = [...apsMap.entries()].map(([b, a]) => ({ bssid: b, ...a })).sort((a, b) => a.rssi - b.rssi);
+  if (!list.length) {
+    el('text', { x: W / 2, y: H / 2, 'text-anchor': 'middle', fill: css('--text-secondary'), 'font-size': 13 }, svg).textContent = 'Nenhuma rede detectada ainda';
+    return;
+  }
+  // mais fracas primeiro, para as fortes ficarem por cima
+  for (const a of list) {
+    const c = fc(a.ch), y = Y(a.rssi), yb = Y(R0);
+    const p = el('path', { class: 'net', d: `M${X(c - 11)},${yb}L${X(c - 8)},${y}L${X(c + 8)},${y}L${X(c + 11)},${yb}` }, svg);
+    p.addEventListener('mousemove', e => { p.classList.add('hover'); showTip(e,
+      `<b>${a.ssid ? esc(a.ssid) : '&lt;oculta&gt;'}</b><br><span class="k">BSSID</span> ${a.bssid}<br><span class="k">Canal</span> ${a.ch} (${c} MHz)<br><span class="k">RSSI</span> ${a.rssi} dBm`); });
+    p.addEventListener('mouseleave', () => { p.classList.remove('hover'); hideTip(); });
+  }
+  // rótulo só na rede mais forte de cada canal (até 6), para não poluir
+  const best = {};
+  for (const a of list) if (!best[a.ch] || a.rssi > best[a.ch].rssi) best[a.ch] = a;
+  Object.values(best).sort((a, b) => b.rssi - a.rssi).slice(0, 6).forEach(a => {
+    el('text', { x: X(fc(a.ch)), y: Y(a.rssi) - 5, 'text-anchor': 'middle', class: 'lbl' }, svg).textContent =
+      (a.ssid || '<oculta>').slice(0, 16);
+  });
+}
+
+// Rampa sequencial azul (tema escuro): valor baixo se aproxima da superfície
+const RAMP = ['#0e3d7e', '#1757ac', '#2370cd', '#338ced', '#6aabf1', '#9dc8f7', '#cce3fd'];
+function hex2rgb(h) { return [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16)); }
+const RAMP_RGB = RAMP.map(hex2rgb);
+function rampColor(t) {
+  t = Math.max(0, Math.min(1, t)) * (RAMP_RGB.length - 1);
+  const i = Math.min(RAMP_RGB.length - 2, Math.floor(t)), f = t - i;
+  return RAMP_RGB[i].map((v, k) => Math.round(v + (RAMP_RGB[i + 1][k] - v) * f));
+}
+const SURF = hex2rgb('#191919');
+function renderWaterfall() {
+  const cv = $('#wf'), ctx = cv.getContext('2d');
+  const img = ctx.createImageData(NCH, HIST);
+  for (let r = 0; r < HIST; r++) for (let c = 0; c < NCH; c++) {
+    const v = history[r] ? history[r][c] : null;
+    const rgb = v == null ? SURF : rampColor((v + 95) / 65);
+    const o = (r * NCH + c) * 4;
+    img.data[o] = rgb[0]; img.data[o + 1] = rgb[1]; img.data[o + 2] = rgb[2]; img.data[o + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+}
+$('#grad').style.background = `linear-gradient(90deg, ${RAMP.join(',')})`;
+$('#wfx').innerHTML = Array.from({ length: NCH }, (_, i) => `<span>${i + 1}</span>`).join('');
+$('#wf').addEventListener('mousemove', e => {
+  const rc = e.currentTarget.getBoundingClientRect();
+  const c = Math.floor((e.clientX - rc.left) / rc.width * NCH), r = Math.floor((e.clientY - rc.top) / rc.height * HIST);
+  const row = history[r];
+  if (!row) { hideTip(); return; }
+  const v = row[c];
+  showTip(e, `<b>Canal ${c + 1}</b> · ${r === 0 ? 'última varredura' : r + ' varreduras atrás'}<br><span class="k">RSSI máx</span> ${v == null ? 'sem quadros' : v + ' dBm'}`);
+});
+$('#wf').addEventListener('mouseleave', hideTip);
+
+function renderTable() {
+  let h = '';
+  for (let ch = 1; ch <= NCH; ch++) {
+    const d = latest[ch];
+    if (!d) { h += `<tr><td>${ch}</td><td>${fc(ch)} MHz</td><td colspan="6" style="color:var(--text-secondary)">—</td></tr>`; continue; }
+    const s = d.ms / 1000;
+    h += `<tr><td>${ch}</td><td>${fc(ch)} MHz</td><td>${(d.n / s).toFixed(0)}</td><td>${(d.b / 1024 / s).toFixed(1)}</td>` +
+      `<td>${d.n ? d.rmax + ' dBm' : '—'}</td><td>${d.n ? d.ravg + ' dBm' : '—'}</td><td>${d.n ? d.nf + ' dBm' : '—'}</td><td>${d.ap}</td></tr>`;
+  }
+  $('#tbl').innerHTML = h;
+}
+
+// ---------------- Tooltip ----------------
+function showTip(e, html) {
+  const t = $('#tip'); t.innerHTML = html; t.style.display = 'block';
+  const x = Math.min(e.clientX + 14, innerWidth - t.offsetWidth - 8), y = Math.min(e.clientY + 14, innerHeight - t.offsetHeight - 8);
+  t.style.left = x + 'px'; t.style.top = y + 'px';
+}
+function hideTip() { $('#tip').style.display = 'none'; }
+
+// ---------------- Web Serial ----------------
+let port = null, reader = null, keepReading = false, readLoopDone = null, demoTimer = null;
+let lineErrors = 0, helloCount = 0, lastMsgAt = 0, noDataTimer = null;
+// Erros de linha que o Web Serial reporta mas que NÃO encerram a porta:
+// basta pegar um novo leitor e continuar. Acontecem no reset do ESP32
+// (bootloader a 115200 baud), com ruído no cabo ou se o buffer encher.
+const NONFATAL = new Set(['BreakError', 'FramingError', 'ParityError', 'BufferOverrunError']);
+
+function banner(t) { const b = $('#banner'); b.style.display = t ? 'block' : 'none'; b.textContent = t || ''; }
+function resetData() {
+  for (const k in latest) delete latest[k];
+  pendingRow.fill(null); history.length = 0; apsMap.clear(); sweeps = 0;
+  $('#sweeps').textContent = 0; scheduleRender(true);
+}
+
+const LOG_MAX = 60, logLines = [];
+function logLine(t) {
+  logLines.push(new Date().toLocaleTimeString() + '  ' + t);
+  if (logLines.length > LOG_MAX) logLines.shift();
+  $('#log').textContent = logLines.join('\n');
+}
+function updateDiag() { $('#lineErr').textContent = lineErrors; $('#resets').textContent = Math.max(0, helloCount - 1); }
+
+function handleLine(line) {
+  if (line.startsWith('{')) {
+    try { handleMsg(JSON.parse(line)); lastMsgAt = Date.now(); return; } catch (_) { /* cai no log */ }
+  }
+  // Remove caracteres de controle (lixo de baud errado) antes de mostrar
+  const clean = line.replace(/[\x00-\x08\x0B-\x1F\x7F]/g, '·');
+  if (clean.trim()) logLine(clean.slice(0, 200));
+}
+
+async function connect() {
+  if (!('serial' in navigator)) { banner('Este navegador não suporta Web Serial. Use Chrome ou Edge no computador.'); return; }
+  stopDemo();
+  try {
+    port = await navigator.serial.requestPort();
+    await port.open({ baudRate: 921600, bufferSize: 65536 });
+    // DTR/RTS inativos: com o circuito de auto-reset das placas de desenvolvimento,
+    // o ESP32 reinicia uma vez e roda o programa normalmente (não entra em modo de gravação).
+    await port.setSignals({ dataTerminalReady: false, requestToSend: false });
+  } catch (e) {
+    banner('Não foi possível abrir a porta: ' + e.message + ' (outro programa, como o Monitor Serial, está usando a porta?)');
+    port = null; return;
+  }
+  resetData(); banner('');
+  lineErrors = 0; helloCount = 0; lastMsgAt = 0; updateDiag();
+  logLine('Porta aberta a 921600 baud');
+  $('#status').textContent = 'conectado'; $('#btnConnect').textContent = 'Desconectar';
+  clearInterval(noDataTimer);
+  const openedAt = Date.now();
+  noDataTimer = setInterval(() => {
+    if (!port) return;
+    if (!lastMsgAt && Date.now() - openedAt > 6000)
+      banner('Nenhuma medição recebida ainda. Confira se o espectro.ino foi gravado nesta placa e se escolheu a porta certa. Veja o "Log da serial" abaixo.');
+    else if (lastMsgAt && Date.now() - lastMsgAt > 6000)
+      banner('As medições pararam de chegar. Veja o "Log da serial" abaixo (o ESP32 pode ter travado ou reiniciado).');
+    else if (lastMsgAt) banner('');
+  }, 1000);
+  readLoopDone = readLoop();
+}
+
+async function readLoop() {
+  keepReading = true;
+  const dec = new TextDecoder();
+  let buf = '';
+  while (port && port.readable && keepReading) {
+    reader = port.readable.getReader();
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let i;
+        while ((i = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, i).replace(/\r$/, ''); buf = buf.slice(i + 1);
+          handleLine(line);
+        }
+        if (buf.length > 8192) buf = '';  // sem quebra de linha há muito tempo: é lixo
+      }
+    } catch (e) {
+      if (NONFATAL.has(e.name)) {
+        // erro momentâneo de linha: descarta a linha parcial e continua lendo
+        lineErrors++; updateDiag(); buf = '';
+        logLine(`(${e.name}: erro de linha ignorado; comum quando o ESP32 reinicia)`);
+      } else {
+        banner('Conexão serial perdida: ' + e.message + ' (cabo desconectado?)');
+        logLine('Erro fatal: ' + e.name + ' ' + e.message);
+        keepReading = false;
+      }
+    } finally {
+      reader.releaseLock();
+      reader = null;
+    }
+  }
+  await closePort();
+}
+
+async function closePort() {
+  clearInterval(noDataTimer);
+  if (!port) return;
+  const p = port; port = null;
+  try { await p.close(); } catch (_) {}
+  logLine('Porta fechada');
+  $('#status').textContent = 'desconectado'; $('#btnConnect').textContent = 'Conectar ao ESP32';
+}
+
+async function disconnect() {
+  keepReading = false;
+  if (reader) { try { await reader.cancel(); } catch (_) {} }
+  if (readLoopDone) await readLoopDone; else await closePort();
+}
+$('#btnConnect').onclick = () => port ? disconnect() : connect();
+
+// ---------------- Demonstração (dados simulados) ----------------
+function stopDemo() { if (demoTimer) { clearInterval(demoTimer); demoTimer = null; $('#btnDemo').textContent = 'Demonstração'; banner(''); $('#status').textContent = port ? 'conectado' : 'desconectado'; } }
+function startDemo() {
+  resetData();
+  banner('DADOS SIMULADOS: modo demonstração, nada disso vem do rádio. Clique em "Conectar ao ESP32" para dados reais.');
+  $('#status').textContent = 'demonstração'; $('#btnDemo').textContent = 'Parar demonstração';
+  const fake = [
+    { bssid: 'DE:MO:00:00:00:01', ssid: 'Simulada-Casa', ch: 1, base: -48 },
+    { bssid: 'DE:MO:00:00:00:02', ssid: 'Simulada-Vizinho', ch: 6, base: -71 },
+    { bssid: 'DE:MO:00:00:00:03', ssid: 'Simulada-Escritorio', ch: 6, base: -63 },
+    { bssid: 'DE:MO:00:00:00:04', ssid: '', ch: 11, base: -80 },
+    { bssid: 'DE:MO:00:00:00:05', ssid: 'Simulada-Loja', ch: 11, base: -58 },
+  ];
+  let ch = 1, t = 0;
+  helloCount = 0;
+  handleMsg({ t: 'hello', fw: 'simulado', dwell: 150 });
+  demoTimer = setInterval(() => {
+    const here = fake.filter(a => Math.abs(a.ch - ch) <= 2);
+    const busy = here.reduce((s, a) => s + Math.max(0, a.base + 95) * (a.ch === ch ? 1 : 0.25), 0);
+    const n = Math.round(busy * (0.6 + Math.random() * 0.8) * (ch === 6 && (t % 40) > 25 ? 3 : 1) / 4);
+    const rmax = here.length ? Math.max(...here.map(a => a.base - Math.abs(a.ch - ch) * 9)) + Math.round(Math.random() * 6) : -128;
+    handleMsg({ t: 'ch', ch, ms: 150, n, b: n * (120 + Math.round(Math.random() * 400)), rmax: n ? rmax : 0, ravg: n ? rmax - 9 : 0, nf: -96, ap: here.filter(a => a.ch === ch).length, drop: 0 });
+    if (++ch > NCH) {
+      ch = 1; t++;
+      fake.forEach(a => handleMsg({ t: 'ap', bssid: a.bssid, ssid: a.ssid, ch: a.ch, rssi: a.base + Math.round(Math.random() * 6 - 3) }));
+      handleMsg({ t: 'sweep', i: t, dwell: 150 });
+    }
+  }, 150);
+}
+$('#btnDemo').onclick = () => demoTimer ? stopDemo() : startDemo();
+
+render(); renderWaterfall();
+if (location.hash === '#demo') startDemo();  // abrir visualizador.html#demo já em demonstração
+</script>
+</body>
+</html>
